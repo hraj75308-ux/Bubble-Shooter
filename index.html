@@ -619,60 +619,123 @@
         initialized: false,
         gameplayActive: false,
         adBusy: false,
+        _initPromise: null,
         init() {
-          try {
-            const sdk = window.CrazyGames && window.CrazyGames.SDK;
-            if (sdk && typeof sdk.init === "function") {
-              Promise.resolve(sdk.init())
-                .then(() => { this.initialized = true; })
-                .catch(() => { this.initialized = false; });
-            }
-          } catch (_) {
-            this.initialized = false;
-          }
+          if (this._initPromise) return this._initPromise;
+          this._initPromise = new Promise((resolve) => {
+            const startTime = Date.now();
+            const tryInit = () => {
+              const sdk = window.CrazyGames && window.CrazyGames.SDK;
+              if (!sdk) {
+                if (Date.now() - startTime < 5000) {
+                  setTimeout(tryInit, 120);
+                } else {
+                  resolve(false);
+                }
+                return;
+              }
+              if (sdk.environment === "disabled" || sdk.environment === "local") {
+                resolve(false);
+                return;
+              }
+              try {
+                if (typeof sdk.init === "function") {
+                  Promise.resolve(sdk.init())
+                    .then(() => {
+                      this.initialized = true;
+                      resolve(true);
+                    })
+                    .catch(() => {
+                      this.initialized = false;
+                      resolve(false);
+                    });
+                } else {
+                  this.initialized = Boolean(sdk.game);
+                  resolve(this.initialized);
+                }
+              } catch (_) {
+                this.initialized = false;
+                resolve(false);
+              }
+            };
+            tryInit();
+          });
+          return this._initPromise;
+        },
+        async _sdkGame() {
+          const ok = await this.init();
+          if (!ok || !this.initialized) return null;
+          const sdk = window.CrazyGames && window.CrazyGames.SDK;
+          if (!sdk || sdk.environment === "disabled") return null;
+          return sdk.game || null;
         },
         gameplayStart() {
-          if (!this.initialized || this.gameplayActive) return;
+          if (this.gameplayActive || this.adBusy) return;
           this.gameplayActive = true;
-          try { window.CrazyGames.SDK.game?.gameplayStart?.(); } catch (_) {}
+          this._sdkGame()
+            .then((game) => {
+              if (!game || !this.gameplayActive || this.adBusy) return;
+              try { game.gameplayStart?.(); } catch (_) {}
+            })
+            .catch(() => {});
         },
         gameplayStop() {
-          if (!this.initialized || !this.gameplayActive) return;
+          if (!this.gameplayActive) return;
           this.gameplayActive = false;
-          try { window.CrazyGames.SDK.game?.gameplayStop?.(); } catch (_) {}
+          this._sdkGame()
+            .then((game) => {
+              if (!game) return;
+              try { game.gameplayStop?.(); } catch (_) {}
+            })
+            .catch(() => {});
         },
         happyTime() {
-          if (!this.initialized) return;
-          try { window.CrazyGames.SDK.game?.happyTime?.(); } catch (_) {}
+          this._sdkGame()
+            .then((game) => {
+              if (!game || this.adBusy) return;
+              try { game.happyTime?.(); } catch (_) {}
+            })
+            .catch(() => {});
         },
         async requestAd(type = "midgame") {
           if (this.adBusy) return;
-          const adApi = window.CrazyGames && window.CrazyGames.SDK && window.CrazyGames.SDK.ad;
-          if (!this.initialized || !adApi || typeof adApi.requestAd !== "function") return;
+          const ok = await this.init();
+          const sdk = window.CrazyGames && window.CrazyGames.SDK;
+          const adApi = ok && this.initialized && sdk && sdk.environment !== "disabled" ? sdk.ad : null;
+          if (!adApi || typeof adApi.requestAd !== "function") return;
+
           this.adBusy = true;
-          const wasActive = this.gameplayActive;
-          if (wasActive) this.gameplayStop();
+          const shouldResume = this.gameplayActive;
+          if (shouldResume) {
+            this.gameplayStop();
+          }
           try {
-            await adApi.requestAd(type, {
-              adStarted: () => {},
-              adFinished: () => {},
-              adError: () => {}
-            });
+            await Promise.resolve(
+              adApi.requestAd(type, {
+                adStarted: () => {},
+                adFinished: () => {},
+                adError: () => {}
+              })
+            );
           } catch (_) {
           } finally {
             this.adBusy = false;
-            if (wasActive) this.gameplayStart();
+            if (shouldResume && state.phase === "playing") {
+              this.gameplayStart();
+            }
           }
         }
       };
-      CG.init();
+      void CG.init();
 
       let audioCtx = null;
       function playTone(freq, type = "sine", dur = 0.08, vol = 0.07) {
         if (!state.sound || CG.adBusy) return;
         try {
           if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          if (audioCtx.state === "suspended") audioCtx.resume();
+          if (audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
           const osc = audioCtx.createOscillator();
           const gain = audioCtx.createGain();
           osc.type = type;
@@ -913,7 +976,7 @@
         endLvl.textContent = state.level;
         endModal.classList.remove("hidden");
 
-        void CG.requestAd("midgame");
+        CG.requestAd("midgame").catch(() => {});
       }
 
       function spawnBurst(x, y, colorHex, count = 14) {
